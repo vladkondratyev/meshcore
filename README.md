@@ -99,7 +99,7 @@
 | Число соседей и номер экрана в заголовке страницы Neighbors | — | ✅ `Ник [7] 1/2` |
 | Сообщение прочитано на устройстве | когда телефон забрал его или по кнопке | только по кнопке |
 | Очередь сообщений для телефона | 256 сообщений | ≈500 в той же памяти (T114) |
-| Сборки | все платы, все роли | только companion BLE, USB и Wi‑Fi: T114, V3, V4 и ещё 16 плат с экраном и кнопкой |
+| Сборки | все платы, все роли | только companion BLE, USB и Wi‑Fi: T114, V3, V4, ещё 16 плат с экраном и кнопкой и M5Stack Cardputer ADV |
 
 <p align="center">
   <img src="docs/screens/ticker/ticker_t114.gif" alt="Бегущая строка на Heltec T114" width="480">
@@ -629,6 +629,25 @@ set lang ru                      set lang en
 | Nano G2 Ultra | `Nano_G2_Ultra_companion_radio_ble` | `Nano_G2_Ultra_companion_radio_usb` | — |
 | Elecrow ThinkNode M2 | `ThinkNode_M2_companion_radio_ble` | `ThinkNode_M2_companion_radio_usb` | `ThinkNode_M2_companion_radio_wifi` |
 | Seeed Xiao S3 + Wio SX1262 | `Xiao_S3_WIO_companion_radio_ble` | `Xiao_S3_WIO_companion_radio_usb` | `Xiao_S3_WIO_companion_radio_wifi` |
+
+**M5Stack Cardputer ADV** (нужен модуль **Cap LoRa-1262**: своего LoRa-радио у Cardputer нет). Сборка новая и на самом устройстве ещё не проверялась: экран может оказаться перевёрнутым, а радио может не запуститься — тогда напишите в Issues и приложите лог из USB-порта.
+
+| Плата | Bluetooth | USB | Wi‑Fi |
+|---|---|---|---|
+| M5Stack Cardputer ADV + Cap LoRa-1262 | `Cardputer_ADV_companion_radio_ble` | `Cardputer_ADV_companion_radio_usb` | — |
+
+Клавиши Cardputer повторяют жесты одной кнопки, меню то же самое. Кнопка G0 сбоку работает как кнопка на Heltec.
+
+| Клавиша | Как на одной кнопке |
+|---|---|
+| `/` `.` пробел Tab | нажатие — дальше |
+| `,` `;` | два нажатия — назад |
+| Enter | удержание — открыть |
+| Backspace | три нажатия |
+| `q` | четыре нажатия |
+| `` ` `` (Esc) | пять нажатий — домой |
+
+Набор текста прямо с клавиатуры Cardputer и GPS модуля Cap пока не поддерживаются: буквы выбираются так же, как на Heltec. Прошивается файлом `-merged.bin`: удерживая G0, подключите USB-C.
 
 У T-LoRa V2.1 и Station G2 нет Bluetooth-сборки: с новыми функциями она не помещается в память этих плат. Платы на nRF52 (T114, RAK4631, Nano G2 Ultra) прошиваются файлом `.uf2` или `.zip`, остальные (ESP32) — `.bin` и `-merged.bin`, как V3 и V4.
 

@@ -3232,6 +3232,9 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
 #if defined(PIN_USER_BTN_ANA)
   analog_btn.begin();
 #endif
+#if defined(UI_HAS_CARDPUTER_KEYBOARD)
+  keyboard.begin();
+#endif
 
   _node_prefs = node_prefs;
 
@@ -3602,6 +3605,35 @@ void UITask::loop() {
     c = handleManyClicks();
   } else if (ev == BUTTON_EVENT_MANY_CLICK) {    // ten or more: badge
     c = handleManyClicks(true);
+  }
+#endif
+#if defined(UI_HAS_CARDPUTER_KEYBOARD)
+  {   // the Cardputer keys stand for the gestures of the single button
+    char k = keyboard.poll();
+    if (k != 0 && c == 0) {
+      if (closeClockPeek()) k = 0;
+      switch ((uint8_t)k) {
+        case 0: break;
+        case KEY_RIGHT: case KEY_DOWN: case '/': case '.': case ' ': case 9:
+          c = checkDisplayOn(KEY_NEXT); break;                 // click: next
+        case KEY_LEFT: case KEY_UP: case ',': case ';':
+          c = handleDoubleClick(KEY_PREV); break;              // double click: previous
+        case KEY_ENTER:
+          c = handleLongPress(KEY_ENTER); break;               // hold: open / act
+        case 8:
+          c = handleTripleClick(KEY_SELECT); break;            // triple click: back / delete
+        case KEY_CANCEL: case '`':
+          if (checkDisplayOn(KEY_CANCEL)) {                    // five clicks: home
+            if (inCompose() || inSent()) c = handleQuadClick(KEY_PENTA);
+            else goHomeAll();
+          }
+          break;
+        case 'q':
+          c = handleQuadClick(KEY_QUAD); break;                // four clicks
+        default:
+          checkDisplayOn(0); break;                            // any other key wakes the screen
+      }
+    }
   }
 #endif
 #if defined(UI_HAS_ROTARY_INPUT)

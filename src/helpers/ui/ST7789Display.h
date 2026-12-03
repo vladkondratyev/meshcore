@@ -25,6 +25,9 @@ public:
   ST7789Display() : DisplayDriver(128, 64), display(&SPI, PIN_TFT_RST, PIN_TFT_DC, PIN_TFT_CS, GEOMETRY_RAWMODE, 320, 170,PIN_TFT_SDA,-1,PIN_TFT_SCL), _textSize(1) {_isOn = false;}
 #elif defined(THINKNODE_M9)
   ST7789Display() : DisplayDriver(128, 64), display(&SPI, ST7789_RESET, ST7789_RS, ST7789_CS, GEOMETRY_RAWMODE, 320, 240, ST7789_SDA, ST7789_MISO, ST7789_SCK), _textSize(1) {_isOn = false;}
+#elif defined(M5STACK_CARDPUTER_ADV)
+  // own SPI host: the radio keeps FSPI on its own pins (14/39/40)
+  ST7789Display() : DisplayDriver(128, 64), display(new SPIClass(HSPI), PIN_TFT_RST, PIN_TFT_DC, PIN_TFT_CS, GEOMETRY_RAWMODE, 240, 135, PIN_TFT_SDA, -1, PIN_TFT_SCL), _textSize(1) {_isOn = false;}
 #else
   ST7789Display() : DisplayDriver(128, 64), display(&SPI1, PIN_TFT_RST, PIN_TFT_DC, PIN_TFT_CS, GEOMETRY_RAWMODE, 240, 135), _textSize(1) {_isOn = false;}
 #endif
