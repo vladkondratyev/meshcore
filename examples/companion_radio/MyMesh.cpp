@@ -5,8 +5,8 @@
 #endif
 
 #include <Arduino.h> // needed for PlatformIO
-#ifdef WIFI_SSID
-  #include <WiFi.h>
+#ifdef ENABLE_WIFI_INTERFACE
+#include <WiFi.h>
 #endif
 #include <Mesh.h>
 
@@ -88,6 +88,7 @@ public:
 #define CMD_SET_DEFAULT_FLOOD_SCOPE   63
 #define CMD_GET_DEFAULT_FLOOD_SCOPE   64
 #define CMD_SEND_RAW_PACKET           65
+#define CMD_RUN_CLI_COMMAND           66  // v14+
 
 // Stats sub-types for CMD_GET_STATS
 #define STATS_TYPE_CORE               0
@@ -123,6 +124,7 @@ public:
 #define RESP_ALLOWED_REPEAT_FREQ      26
 #define RESP_CODE_CHANNEL_DATA_RECV   27
 #define RESP_CODE_DEFAULT_FLOOD_SCOPE 28
+#define RESP_CODE_CLI_REPLY           29  // v14+, a reply to CMD_RUN_CLI_COMMAND
 
 #define MAX_CHANNEL_DATA_LENGTH       (MAX_FRAME_SIZE - 9)
 
@@ -223,6 +225,7 @@ void MyMesh::updateContactFromFrame(ContactInfo &contact, uint32_t& last_mod, co
   memcpy(contact.out_path, &frame[i], MAX_PATH_SIZE);
   i += MAX_PATH_SIZE;
   memcpy(contact.name, &frame[i], 32);
+  contact.name[sizeof(contact.name) - 1] = 0;   // the app is not trusted to NUL-terminate
   i += 32;
   memcpy(&contact.last_advert_timestamp, &frame[i], 4);
   i += 4;
@@ -346,9 +349,7 @@ void MyMesh::uiRetryCheck() {
     _ui_ack = old_ack;
     return;
   }
-#ifdef DISPLAY_CLASS
-  if (_ui) _ui->onUiRetry(old_ack, _ui_ack, _ui_ack_until);
-#endif
+  if (_listener) _listener->onUiRetry(old_ack, _ui_ack, _ui_ack_until);
 }
 
 bool MyMesh::uiPing(const uint8_t* pub_prefix) {
@@ -376,7 +377,7 @@ bool MyMesh::nightNow() const {
   if (!_prefs.night_on) return false;
   uint32_t now = const_cast<MyMesh*>(this)->getRTCClock()->getCurrentTime();
   if (now < 1000000000UL) return false;
-  int64_t local = (int64_t)now + (int64_t)_prefs.tz_offset_mins * 60;
+  int64_t local = (int64_t)now + (int64_t)_prefs.tzMins() * 60;
   if (local < 0) local = 0;
   int h = (int)(((uint32_t)local / 3600UL) % 24UL);
   int from = _prefs.night_from % 24, to = _prefs.night_to % 24;
@@ -474,14 +475,10 @@ float MyMesh::getAirtimeBudgetFactor() const {
 }
 
 int MyMesh::getInterferenceThreshold() const {
-  return 0; // disabled for now, until currentRSSI() problem is resolved
+  return _prefs.interference_threshold;
 }
 bool MyMesh::getCADEnabled() const {
-  return false; // hardware CAD before TX (disabled by default, until configurable)
-}
-
-int MyMesh::getAGCResetInterval() const {
-  return 4000; // SX1262 analog/AGC can stick; companion had no reset
+  return _prefs.cad_enabled;
 }
 
 void MyMesh::restoreRadioAfterScan() {
@@ -499,11 +496,11 @@ int MyMesh::calcRxDelay(float score, uint32_t air_time) const {
 }
 
 uint32_t MyMesh::getRetransmitDelay(const mesh::Packet *packet) {
-  uint32_t t = (_radio->getEstAirtimeFor(packet->getPathByteLen() + packet->payload_len + 2) * 0.5f);
+  uint32_t t = (_radio->getEstAirtimeFor(packet->getPathByteLen() + packet->payload_len + 2) * _prefs.tx_delay_factor);
   return getRNG()->nextInt(0, 5*t + 1);
 }
 uint32_t MyMesh::getDirectRetransmitDelay(const mesh::Packet *packet) {
-  uint32_t t = (_radio->getEstAirtimeFor(packet->getPathByteLen() + packet->payload_len + 2) * 0.2f);
+  uint32_t t = (_radio->getEstAirtimeFor(packet->getPathByteLen() + packet->payload_len + 2) * _prefs.direct_tx_delay_factor);
   return getRNG()->nextInt(0, 5*t + 1);
 }
 
@@ -565,7 +562,7 @@ uint8_t MyMesh::getAutoAddMaxHops() const {
 
 void MyMesh::onContactOverwrite(const uint8_t* pub_key) {
     _store->deleteBlobByKey(pub_key, PUB_KEY_SIZE); // delete from storage
-  if (_serial->isConnected()) {
+  if (_serial && _serial->isConnected()) {
     out_frame[0] = PUSH_CODE_CONTACT_DELETED;
     memcpy(&out_frame[1], pub_key, PUB_KEY_SIZE);
     _serial->writeFrame(out_frame, 1 + PUB_KEY_SIZE);
@@ -573,7 +570,7 @@ void MyMesh::onContactOverwrite(const uint8_t* pub_key) {
 }
 
 void MyMesh::onContactsFull() {
-  if (_serial->isConnected()) {
+  if (_serial && _serial->isConnected()) {
     out_frame[0] = PUSH_CODE_CONTACTS_FULL;
     _serial->writeFrame(out_frame, 1);
   }
@@ -588,10 +585,6 @@ void MyMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path
       memcpy(&out_frame[1], contact.id.pub_key, PUB_KEY_SIZE);
       _serial->writeFrame(out_frame, 1 + PUB_KEY_SIZE);
     }
-  } else {
-#ifdef DISPLAY_CLASS
-    if (_ui) _ui->notify(UIEventType::newContactMessage);
-#endif
   }
 
   // add inbound-path to mem cache
@@ -614,6 +607,8 @@ void MyMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path
     p->recv_timestamp = getRTCClock()->getCurrentTime();
     p->path_len = mesh::Packet::copyPath(p->path, path, path_len);
   }
+
+  if (_listener) _listener->onDiscoveredContact(contact, is_new, path_len, path);
 
   if (!is_new) dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY); // only schedule lazy write for contacts that are in contacts[]
 }
@@ -712,6 +707,11 @@ void MyMesh::onContactPathUpdated(const ContactInfo &contact) {
 }
 
 ContactInfo*  MyMesh::processAck(const uint8_t *data) {
+  if (_listener) {
+    uint32_t ack_crc;
+    memcpy(&ack_crc, data, 4);
+    _listener->onACKRecv(ack_crc);
+  }
 #if ENV_INCLUDE_GPS == 1
   if (_bcn_try >= 0 && !_bcn_ok) {   // a beacon to a contact: any of its tries
     for (int i = 0; i <= _bcn_try && i < 3; i++) {
@@ -742,24 +742,20 @@ ContactInfo*  MyMesh::processAck(const uint8_t *data) {
       _ping_hops = (pc && pc->out_path_len != OUT_PATH_UNKNOWN) ? (pc->out_path_len & 0x3F) : -1;
     }
     memset(_ui_try_acks, 0, sizeof(_ui_try_acks));
-#ifdef DISPLAY_CLASS
-    if (_ui) {
+    if (_listener) {
       uint8_t key[6];
-      _ui->onUiAck((const uint8_t*)&current, key);   // marks it in the Sent list
-      _ui->notify(UIEventType::ack);
+      _listener->onUiAck((const uint8_t*)&current, key);   // marks it in the Sent list
+      _listener->onUiConfirmed();
     }
-#endif
     return _ui_ack_contact;
   }
-#ifdef DISPLAY_CLASS
   {   // an earlier message from the device UI, confirmed late
     uint8_t key[6];
-    if (_ui && _ui->onUiAck(data, key)) {
-      _ui->notify(UIEventType::ack);
+    if (_listener && _listener->onUiAck(data, key)) {
+      _listener->onUiConfirmed();
       return lookupContactByPubKey(key, 6);
     }
   }
-#endif
   // see if matches any in a table
   for (int i = 0; i < EXPECTED_ACK_TABLE_SIZE; i++) {
     if (memcmp(data, &expected_ack_table[i].ack, 4) == 0) { // got an ACK from recipient
@@ -813,18 +809,15 @@ void MyMesh::queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packe
     _serial->writeFrame(frame, 1);
   }
 
-#ifdef DISPLAY_CLASS
-  // we only want to show text messages on display, not cli data
-  if (_ui) for (int k = queued >> 1; k > 0; k--) _ui->clearTakenMsg();
-  if (should_display && (queued & 1) && _ui) {
-    ui_rx_is_ch = 0;
-    memcpy(ui_rx_key, from.id.pub_key, sizeof(ui_rx_key));
-    _ui->newMsg(path_len, from.name, text, offline_queue_len, false);
-    if (!_serial->isConnected()) {
-      _ui->notify(UIEventType::contactMessage);
+  if (_listener) for (int k = queued >> 1; k > 0; k--) _listener->clearTakenMsg();
+  if (_listener && (queued & 1)) {
+    if (should_display) {   // the UI replies to this sender
+      ui_rx_is_ch = 0;
+      memcpy(ui_rx_key, from.id.pub_key, sizeof(ui_rx_key));
     }
+    _listener->onMessageRecv(pkt, from, txt_type, sender_timestamp, text);
+    _listener->onQueueSizeChanged(offline_queue_len);
   }
-#endif
 }
 
 bool MyMesh::filterRecvFloodPacket(mesh::Packet* packet) {
@@ -991,10 +984,21 @@ bool MyMesh::relayText(const ContactInfo& from, const char* text) {
   return true;
 }
 
-void MyMesh::onCommandDataRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp,
-                               const char *text) {
+void MyMesh::onCommandDataRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp, const char *text) {
   markConnectionActive(from); // in case this is from a server, and we have a connection
   queueMessage(from, TXT_TYPE_CLI_DATA, pkt, sender_timestamp, NULL, 0, text);
+}
+
+void MyMesh::onCLICommandRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp,
+                               const char *text, char* reply) {
+  markConnectionActive(from); // in case this is from a server, and we have a connection
+  if (from.isRemoteCLIAllowed()) {
+    if (!handleCommand(text, sender_timestamp, reply)) {
+      strcat(reply, "Unknown command");   // reply may have cmd prefix from 'text'
+    }
+  } else {
+    queueMessage(from, TXT_TYPE_CLI_COMMAND, pkt, sender_timestamp, NULL, 0, text);
+  }
 }
 
 void MyMesh::onSignedMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp,
@@ -1036,25 +1040,19 @@ void MyMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packe
     uint8_t frame[1];
     frame[0] = PUSH_CODE_MSG_WAITING; // send push 'tickle'
     _serial->writeFrame(frame, 1);
-  } else {
-#ifdef DISPLAY_CLASS
-    if ((queued & 1) && _ui) _ui->notify(UIEventType::channelMessage);
-#endif
   }
-#ifdef DISPLAY_CLASS
-  if (_ui) for (int k = queued >> 1; k > 0; k--) _ui->clearTakenMsg();
-  if (queued & 1) {
-    // Get the channel name from the channel index
-    const char *channel_name = "Unknown";
-    ChannelDetails channel_details;
-    if (getChannel(channel_idx, channel_details)) {
-      channel_name = channel_details.name;
-    }
+  if (_listener) for (int k = queued >> 1; k > 0; k--) _listener->clearTakenMsg();
+  if (_listener && (queued & 1)) {
     ui_rx_is_ch = 1;
     ui_rx_ch = channel_idx;
-    if (_ui) _ui->newMsg(path_len, channel_name, text, offline_queue_len, true);
+    // Get the channel name from the channel index
+    ChannelDetails channel_details;
+    if (!getChannel(channel_idx, channel_details)) {
+      strcpy(channel_details.name, "Unknown");
+    }
+    _listener->onChannelMessageRecv(pkt, channel_details, text);
+    _listener->onQueueSizeChanged(offline_queue_len);
   }
-#endif
 }
 
 void MyMesh::onChannelDataRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint16_t data_type,
@@ -1084,14 +1082,15 @@ void MyMesh::onChannelDataRecv(const mesh::GroupChannel &channel, mesh::Packet *
     i += copy_len;
   }
   int queued = addToOfflineQueue(out_frame, i, false);
-#ifdef DISPLAY_CLASS
-  if (_ui) for (int k = queued >> 1; k > 0; k--) _ui->clearTakenMsg();
-#endif
+  if (_listener) for (int k = queued >> 1; k > 0; k--) _listener->clearTakenMsg();
 
   if (_serial->isConnected()) {
     uint8_t frame[1];
     frame[0] = PUSH_CODE_MSG_WAITING; // send push 'tickle'
     _serial->writeFrame(frame, 1);
+  }
+  if (_listener) {
+    _listener->onChannelDataRecv(pkt, channel, data_type, data, data_len);
   }
 }
 
@@ -1140,6 +1139,8 @@ uint8_t MyMesh::onContactRequest(const ContactInfo &contact, uint32_t sender_tim
       memcpy(&reply[4], telemetry.getBuffer(), tlen);
       return 4 + tlen;
     }
+  } else if (_listener) {
+    return _listener->onUnhandledRequest(contact, sender_timestamp, data, len, reply);
   }
   return 0; // unknown
 }
@@ -1220,6 +1221,21 @@ void MyMesh::onContactResponse(const ContactInfo &contact, const uint8_t *data, 
     memcpy(&out_frame[i], &data[4], len - 4);
     i += (len - 4);
     _serial->writeFrame(out_frame, i);
+  } else {
+    bool handled;
+    if (_listener && len > 4) {
+      handled = _listener->onUnhandledResponse(contact, tag, &data[4], len - 4);
+    } else {
+      handled = false;
+    }
+    if (!handled) {   // let the app know about unknown/unhandled responses (eg. push telemetry packets)
+      int i = 0;
+      out_frame[i++] = PUSH_CODE_BINARY_RESPONSE;
+      out_frame[i++] = 0; // reserved
+      memcpy(&out_frame[i], data, len);
+      i += len;
+      _serial->writeFrame(out_frame, i);
+    }
   }
 }
 
@@ -1288,6 +1304,8 @@ void MyMesh::onControlDataRecv(mesh::Packet *packet) {
   } else {
     MESH_DEBUG_PRINTLN("onControlDataRecv(), data received while app offline");
   }
+
+  if (_listener) _listener->onControlDataRecv(packet);
 }
 
 void MyMesh::onRawDataRecv(mesh::Packet *packet) {
@@ -1307,6 +1325,9 @@ void MyMesh::onRawDataRecv(mesh::Packet *packet) {
     _serial->writeFrame(out_frame, i);
   } else {
     MESH_DEBUG_PRINTLN("onRawDataRecv(), data received while app offline");
+  }
+  if (_listener) {
+    _listener->onRawDataRecv(packet);
   }
 }
 
@@ -1338,6 +1359,9 @@ void MyMesh::onTraceRecv(mesh::Packet *packet, uint32_t tag, uint32_t auth_code,
   } else {
     MESH_DEBUG_PRINTLN("onTraceRecv(), data received while app offline");
   }
+  if (_listener) {
+    _listener->onTraceRecv(packet, tag, auth_code, flags, path_snrs, path_hashes, path_len);
+  }
 }
 
 uint32_t MyMesh::calcFloodTimeoutMillisFor(uint32_t pkt_airtime_millis) const {
@@ -1352,15 +1376,16 @@ uint32_t MyMesh::calcDirectTimeoutMillisFor(uint32_t pkt_airtime_millis, uint8_t
 
 void MyMesh::onSendTimeout() {}
 
-MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMeshTables &tables, DataStore& store, AbstractUITask* ui)
+MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMeshTables &tables, DataStore& store)
     : BaseChatMesh(radio, *new ArduinoMillis(), rng, rtc, *new StaticPoolPacketManager(16), tables),
-      _serial(NULL), telemetry(MAX_PACKET_PAYLOAD - 4), _store(&store), _ui(ui), _iter(0) {
+      _serial(NULL), telemetry(MAX_PACKET_PAYLOAD - 4), _store(&store), _listener(NULL), _iter(0) {
   _iter_started = false;
   _iter_console_pending = false;
   _console_push_msg = false;
   _console_ack = 0;
   _console_ack_at = 0;
   _cli_rescue = false;
+  cli_command[0] = 0;
   offline_queue_len = 0;
   offline_queue_used = 0;
   app_target_ver = 0;
@@ -1384,6 +1409,9 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
 
   // defaults
   _prefs.airtime_factor = 1.0;
+  _prefs.tx_delay_factor = 0.5f;
+  _prefs.direct_tx_delay_factor = 0.2f;
+  _prefs.agc_reset_interval = 1;   // x4 s: the SX1262 analog part / AGC can stick
   strcpy(_prefs.node_name, "NONAME");
   _prefs.freq = LORA_FREQ;
   _prefs.sf = LORA_SF;
@@ -1397,7 +1425,11 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   _beacon_sent_at = 0;
 #endif
   _prefs.radio_fem_rxgain = 0;  // FEM RX LNA off (Heltec V4.3 bypass)
+#ifdef RADIO_FEM_TXGAIN
+  _prefs.radio_fem_txgain = RADIO_FEM_TXGAIN;   // board-specific default for PA
+#else
   _prefs.radio_fem_txgain = 0;
+#endif
   //_prefs.rx_delay_base = 10.0f;  enable once new algo fixed
   _prefs.setRepeatEn(false);
 #if defined(USE_SX1262) || defined(USE_SX1268)
@@ -1409,7 +1441,7 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
 #endif
 }
 
-void MyMesh::begin(bool has_display) {
+void MyMesh::begin() {
   BaseChatMesh::begin();
 
   if (!_store->loadMainIdentity(self_id)) {
@@ -1445,6 +1477,7 @@ void MyMesh::begin(bool has_display) {
 
   // load persisted prefs
   _store->loadPrefs(_prefs);
+  if (_prefs.migrateForkPrefs()) _store->savePrefs(_prefs);
   memset(_phrase_ovr, 0, sizeof(_phrase_ovr));
   relays.begin(_store);
   if (_store->loadRaw("/badge", _badge, sizeof(_badge))) _badge[UI_BADGE_LEN - 1] = 0;
@@ -1459,6 +1492,8 @@ void MyMesh::begin(bool has_display) {
 
   // sanitise bad pref values
   _prefs.rx_delay_base = constrain(_prefs.rx_delay_base, 0, 20.0f);
+  _prefs.tx_delay_factor = constrain(_prefs.tx_delay_factor, 0, 2.0f);
+  _prefs.direct_tx_delay_factor = constrain(_prefs.direct_tx_delay_factor, 0, 2.0f);
   _prefs.airtime_factor = constrain(_prefs.airtime_factor, 0, 9.0f);
   _prefs.freq = constrain(_prefs.freq, 150.0f, 2500.0f);
   _prefs.bw = constrain(_prefs.bw, 7.8f, 500.0f);
@@ -1477,39 +1512,25 @@ void MyMesh::begin(bool has_display) {
     _prefs.beacon_chan = constrain(_prefs.beacon_chan, 0, MAX_GROUP_CHANNELS - 1);
   }
 #endif
+  _prefs.adc_multiplier = constrain(_prefs.adc_multiplier, 0.0f, 10.0f);
+  if (!board.setAdcMultiplier(_prefs.adc_multiplier)) _prefs.adc_multiplier = 0.0f;
 
-#ifdef BLE_PIN_CODE // 123456 by default
-  if (_prefs.ble_pin == 0) {
-#ifdef DISPLAY_CLASS
-    if (has_display && BLE_PIN_CODE == 123456) {
-      StdRNG rng;
-      _active_ble_pin = rng.nextInt(100000, 999999); // random pin each session
-    } else {
-      _active_ble_pin = BLE_PIN_CODE; // otherwise static pin
-    }
-#else
-    _active_ble_pin = BLE_PIN_CODE; // otherwise static pin
-#endif
-  } else {
-    _active_ble_pin = _prefs.ble_pin;
-  }
-#else
-  _active_ble_pin = 0;
-#endif
+  _active_ble_pin = _prefs.ble_pin;
 
   resetContacts();
   _store->loadContacts(this);
   bootstrapRTCfromContacts();
   _clock_pull_tag = 0;
   _clock_next_pull = clockNodesConfigured(_prefs.clock_nodes) ? futureMillis(CLOCK_PULL_FIRST_MS) : 0;
-  addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure Andy's public channel
+  addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure public channel
   _store->loadChannels(this);
 
   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
   radio_driver.setTxPower(_prefs.tx_power_dbm);
   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
-  board.setLoRaFemLnaEnabled(_prefs.radio_fem_rxgain);
-  board.setLoRaFemPaGainEnabled(_prefs.radio_fem_txgain);
+
+  board.attachDynamicPrefs(_prefs.getCustom());
+
   MESH_DEBUG_PRINTLN("RX Boosted Gain Mode: %s",
                      radio_driver.getRxBoostedGainMode() ? "Enabled" : "Disabled");
 
@@ -1531,6 +1552,9 @@ NodePrefs *MyMesh::getNodePrefs() {
 }
 uint32_t MyMesh::getBLEPin() {
   return _active_ble_pin;
+}
+void MyMesh::setBLEPin(uint32_t active_pin) {
+  _active_ble_pin = active_pin;
 }
 
 struct FreqRange {
@@ -1623,6 +1647,20 @@ void MyMesh::handleCmdFrame(size_t len) {
     memcpy(&out_frame[i], _prefs.node_name, tlen);
     i += tlen;
     _serial->writeFrame(out_frame, i);
+  } else if (cmd_frame[0] == CMD_RUN_CLI_COMMAND && len >= 3) { // V14+
+    int i = 1;
+    char *text = (char *)&cmd_frame[i];
+    int tlen = len - i;
+    text[tlen] = 0; // ensure null
+
+    reply_buf[0] = 0;
+    if (!handleCommand(text, 0, reply_buf)) {
+      strcat(reply_buf, "Unknown command");   // reply_buf may have cmd prefix from 'text'
+    }
+    out_frame[0] = RESP_CODE_CLI_REPLY;
+    int rlen = strlen(reply_buf);
+    memcpy(&out_frame[1], reply_buf, rlen);
+    _serial->writeFrame(out_frame, 1 + rlen);
   } else if (cmd_frame[0] == CMD_SEND_TXT_MSG && len >= 14) {
     int i = 1;
     uint8_t txt_type = cmd_frame[i++];
@@ -1677,16 +1715,16 @@ void MyMesh::handleCmdFrame(size_t len) {
       return;
     }
     ContactInfo *recipient = lookupContactByPubKey(pub_key_prefix, 6);
-    if (recipient && (txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_CLI_DATA)) {
+    if (recipient && (txt_type == TXT_TYPE_PLAIN || txt_type == TXT_TYPE_CLI_DATA || txt_type == TXT_TYPE_CLI_COMMAND)) {
       char *text = (char *)&cmd_frame[i];
       int tlen = len - i;
       uint32_t est_timeout;
       text[tlen] = 0; // ensure null
       int result;
       uint32_t expected_ack;
-      if (txt_type == TXT_TYPE_CLI_DATA) {
+      if (txt_type == TXT_TYPE_CLI_DATA || txt_type == TXT_TYPE_CLI_COMMAND) {
         msg_timestamp = getRTCClock()->getCurrentTimeUnique(); // Use node's RTC instead of app timestamp to avoid tripping replay protection
-        result = sendCommandData(*recipient, msg_timestamp, attempt, text, est_timeout);
+        result = sendCommandData(*recipient, msg_timestamp, attempt, txt_type, text, est_timeout);
         expected_ack = 0; // no Ack expected
       } else {
         result = sendMessage(*recipient, msg_timestamp, attempt, text, expected_ack, est_timeout);
@@ -1713,7 +1751,9 @@ void MyMesh::handleCmdFrame(size_t len) {
                         ? ERR_CODE_NOT_FOUND
                         : ERR_CODE_UNSUPPORTED_CMD); // unknown recipient, or unsupported TXT_TYPE_*
     }
-  } else if (cmd_frame[0] == CMD_SEND_CHANNEL_TXT_MSG) { // send GroupChannel text msg
+  } else if (cmd_frame[0] == CMD_SEND_CHANNEL_TXT_MSG && len >= 7) { // send GroupChannel text msg
+    // 7 = code, txt_type, channel_idx and the 4 byte timestamp; the text may be empty.
+    // Without this the text length below is computed as len - 7 and turns negative.
     int i = 1;
     uint8_t txt_type = cmd_frame[i++]; // should be TXT_TYPE_PLAIN
     uint8_t channel_idx = cmd_frame[i++];
@@ -1765,8 +1805,8 @@ void MyMesh::handleCmdFrame(size_t len) {
       writeErrFrame(ERR_CODE_NOT_FOUND); // bad channel_idx
     } else if (data_type == DATA_TYPE_RESERVED) {
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
-    } else if (payload_len > MAX_CHANNEL_DATA_LENGTH) {
-      MESH_DEBUG_PRINTLN("CMD_SEND_CHANNEL_DATA payload too long: %d > %d", payload_len, MAX_CHANNEL_DATA_LENGTH);
+    } else if (payload_len > MAX_GROUP_DATA_LENGTH) {
+      MESH_DEBUG_PRINTLN("CMD_SEND_CHANNEL_DATA payload too long: %d > %d", payload_len, MAX_GROUP_DATA_LENGTH);
       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
     } else if (sendGroupData(channel.channel, path, path_len, data_type, payload, payload_len)) {
       writeOKFrame();
@@ -1972,10 +2012,8 @@ void MyMesh::handleCmdFrame(size_t len) {
     bool shown = false;
     if ((out_len = getFromOfflineQueue(out_frame, &shown)) > 0) {
       _serial->writeFrame(out_frame, out_len);
-#ifdef DISPLAY_CLASS
-      if (shown && _ui) _ui->clearTakenMsg();
-      if (_ui) _ui->msgRead(offline_queue_len);
-#endif
+      if (shown && _listener) _listener->clearTakenMsg();
+      if (_listener) _listener->onQueueSizeChanged(offline_queue_len);
     } else {
       out_frame[0] = RESP_CODE_NO_MORE_MESSAGES;
       _serial->writeFrame(out_frame, 1);
@@ -2115,16 +2153,20 @@ void MyMesh::handleCmdFrame(size_t len) {
 #endif
   } else if (cmd_frame[0] == CMD_SEND_RAW_DATA && len >= 6) {
     int i = 1;
-    int8_t path_len = cmd_frame[i++];
-    if (path_len >= 0 && i + path_len + 4 <= len) { // minimum 4 byte payload
-      uint8_t *path = &cmd_frame[i];
-      i += path_len;
-      auto pkt = createRawData(&cmd_frame[i], len - i);
-      if (pkt) {
-        sendDirect(pkt, path, path_len);
-        writeOKFrame();
+    uint8_t path_len = cmd_frame[i++];
+    if (path_len >= 0 && mesh::Packet::isValidPathLen(path_len)) {
+      uint8_t path[MAX_PATH_SIZE];
+      i += mesh::Packet::writePath(path, &cmd_frame[i], path_len);
+      if (i + 4 > len) {  // min payload 4 bytes
+        writeErrFrame(ERR_CODE_ILLEGAL_ARG);
       } else {
-        writeErrFrame(ERR_CODE_TABLE_FULL);
+        auto pkt = createRawData(&cmd_frame[i], len - i);
+        if (pkt) {
+          sendDirect(pkt, path, path_len);
+          writeOKFrame();
+        } else {
+          writeErrFrame(ERR_CODE_TABLE_FULL);
+        }
       }
     } else {
       writeErrFrame(ERR_CODE_UNSUPPORTED_CMD); // flood, not supported (yet)
@@ -2636,8 +2678,341 @@ void MyMesh::enterCLIRescue() {
   Serial.println("========= CLI Rescue =========");
 }
 
+bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char* reply) {
+  while (*command == ' ') command++; // skip leading spaces
+
+  if (strlen(command) > 4 && command[2] == '|') { // optional prefix (for companion radio CLI)
+    memcpy(reply, command, 3);                    // reflect the prefix back
+    reply += 3;
+    *reply = 0;
+    command += 3;
+  }
+
+  if (_prefs.getRadioPrefs()->handleCommand(command, sender_timestamp, reply)) {  // is radio CLI command?
+    if (_prefs.getRadioPrefs()->isDirty()) { savePrefs(); }
+    return true;
+  }
+
+  if (_prefs.getGpsPrefs()->handleCommand(command, sensors, reply)) {
+    if (_prefs.getGpsPrefs()->isDirty()) { savePrefs(); }
+    return true;
+  }
+
+  // hook for variant-specific CLI processing
+  if (board.handleCommand(command, sender_timestamp, reply)) {
+    if (_prefs.isDirty()) { savePrefs(); }
+    return true;
+  }
+
+  if (strcmp(command, "reboot") == 0) {
+    board.reboot(); // doesn't return
+    return true;
+  }
+
+  if (strcmp(command, "poweroff") == 0 || strcmp(command, "shutdown") == 0) {
+    board.powerOff(); // doesn't return
+    return true;
+  }
+
+  if (memcmp(command, "set name ", 9) == 0) {
+    if (AdvertDataParser::isValidName(&command[9])) {
+      StrHelper::strncpy(_prefs.node_name, &command[9], sizeof(_prefs.node_name));
+      savePrefs();
+      strcpy(reply, "OK");
+    } else {
+      strcpy(reply, "Error, bad chars");
+    }
+    return true;
+  }
+  if (strcmp(command, "get name") == 0) {
+    sprintf(reply, "> %s", _prefs.node_name);
+    return true;
+  }
+
+#ifdef PIN_BUZZER
+  if (strcmp(command, "get buzzer") == 0) {
+    sprintf(reply, "> %s", _prefs.buzzer_quiet ? "off" : "on");
+    return true;
+  }
+  if (memcmp(command, "set buzzer ", 11) == 0) {
+    if (strcmp(&command[11], "on") == 0 || strcmp(&command[11], "off") == 0) {
+      _prefs.buzzer_quiet = strcmp(&command[11], "off") == 0;
+      savePrefs();
+      strcpy(reply, "OK");
+    } else {
+      strcpy(reply, "Error: state must be on or off");
+    }
+    return true;
+  }
+#endif
+
+  if (memcmp(command, "set pin ", 8) == 0) {
+    _prefs.ble_pin = atoi(&command[8]);
+    savePrefs();
+    sprintf(reply, "> pin is now %06d", _prefs.ble_pin);
+    return true;
+  }
+  if (strcmp(command, "set ble.name") == 0) {
+    _prefs.ble_name[0] = 0;
+    savePrefs();
+    sprintf(reply, "> BLE name reset to %s%s (reboot to apply)", BLE_NAME_PREFIX, _prefs.node_name);
+    return true;
+  }
+  if (memcmp(command, "set ble.name ", 13) == 0) {
+    if (AdvertDataParser::isValidName(&command[13])) {
+      StrHelper::strncpy(_prefs.ble_name, &command[13], sizeof(_prefs.ble_name));
+      savePrefs();
+      sprintf(reply, "> BLE name is now %s (reboot to apply)", _prefs.ble_name);
+    } else {
+      strcpy(reply, "Error, bad chars");
+    }
+    return true;
+  }
+  if (strcmp(command, "get ble.name") == 0) {
+    if (_prefs.ble_name[0]) {
+      sprintf(reply, "> %s", _prefs.ble_name);
+    } else {
+      sprintf(reply, "> %s%s", BLE_NAME_PREFIX, _prefs.node_name);
+    }
+    return true;
+  }
+
+#ifdef ENABLE_WIFI_INTERFACE
+  if (memcmp(command, "set wifi.ssid ", 14) == 0) {
+    StrHelper::strncpy(_prefs.wifi_ssid, &command[14], sizeof(_prefs.wifi_ssid));
+    savePrefs();
+    sprintf(reply, "> wifi.ssid is now %s (set wifi.pwd too, then reboot)", _prefs.wifi_ssid);
+    return true;
+  }
+  if (memcmp(command, "set wifi.pwd ", 13) == 0) {
+    StrHelper::strncpy(_prefs.wifi_pwd, &command[13], sizeof(_prefs.wifi_pwd));
+    savePrefs();
+    strcpy(reply, "> wifi.pwd updated (reboot to apply)");
+    return true;
+  }
+  if (strcmp(command, "get wifi.pwd") == 0) {
+    sprintf(reply, "> %s", _prefs.wifi_pwd);
+    return true;
+  }
+  if (strcmp(command, "set wifi.clear") == 0) {
+    _prefs.wifi_ssid[0] = 0;
+    _prefs.wifi_pwd[0] = 0;
+    savePrefs();
+    strcpy(reply, "> wifi config cleared (reboot to apply)");
+    return true;
+  }
+  if (strcmp(command, "get wifi.ssid") == 0) {
+    sprintf(reply, "> %s", _prefs.getWifiSSID()[0] ? _prefs.getWifiSSID() : "(not set)");
+    return true;
+  }
+  if (memcmp(command, "set wifi.enabled ", 17) == 0) {
+    _prefs.wifi_enabled = atoi(&command[17]) ? 1 : 0;
+    savePrefs();
+    sprintf(reply, "> wifi.enabled is now %d (reboot to apply)", _prefs.wifi_enabled);
+    return true;
+  }
+  if (strcmp(command, "get wifi.enabled") == 0) {
+    sprintf(reply, "> %d", _prefs.wifi_enabled);
+    return true;
+  }
+  if (strcmp(command, "get wifi.status") == 0) {
+    strcpy(reply, WiFi.status() == WL_CONNECTED ? "> connected" : "> disconnected");
+    return true;
+  }
+  if (strcmp(command, "get wifi.ip") == 0) {
+    if (WiFi.status() == WL_CONNECTED) {
+      sprintf(reply, "> %s", WiFi.localIP().toString().c_str());
+    } else {
+      strcpy(reply, "> (not connected)");
+    }
+    return true;
+  }
+#endif
+
+  if (strcmp(command, "board") == 0) {
+    strcpy(reply, board.getManufacturerName());
+    return true;
+  }
+
+  if (strcmp(command, "ver") == 0) {
+    sprintf(reply, "%s (Build: %s)", FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
+    return true;
+  }
+
+  if (memcmp(command, "set adc.multiplier ", 19) == 0) {   // same as CommonCLI
+    float mult = atof(&command[19]);
+    if (mult < 0.0f || mult > 10.0f) {
+      strcpy(reply, "Error, must be from 0 to 10");
+    } else if (board.setAdcMultiplier(mult)) {
+      _prefs.adc_multiplier = mult;
+      savePrefs();
+      if (mult == 0.0f) {
+        strcpy(reply, "OK - using default board multiplier");
+      } else {
+        sprintf(reply, "OK - multiplier set to %.3f", mult);
+      }
+    } else {
+      strcpy(reply, "Error: unsupported");
+    }
+    return true;
+  }
+  if (strcmp(command, "get adc.multiplier") == 0) {
+    float mult = board.getAdcMultiplier();
+    if (mult == 0.0f) {
+      strcpy(reply, "Error: unsupported");
+    } else {
+      sprintf(reply, "> %.3f", mult);
+    }
+    return true;
+  }
+
+  if (strcmp(command, "get tz.offset") == 0) {
+    float q = _prefs.tz_offset * 4;
+    sprintf(reply, (q == (int)q && ((int)q & 1)) ? "> %.2f" : "> %.1f", _prefs.tz_offset);
+    return true;
+  }
+  if (memcmp(command, "set tz.offset ", 14) == 0) {
+    float tz = atof(&command[14]);
+    if (tz < -12 || tz > 14) {
+      strcpy(reply, "Error, must be from -12 to +14");
+    } else {
+      _prefs.tz_offset = tz;
+      savePrefs();
+      strcpy(reply, "OK");
+    }
+    return true;
+  }
+#ifdef DISPLAY_CLASS
+  if (memcmp(command, "set ui.show_clock", 17) == 0) {
+    _prefs.ui_show_clock = atoi(&command[17]) ? 1 : 0;
+    savePrefs();
+    sprintf(reply, "> now %d", _prefs.ui_show_clock);
+    return true;
+  }
+  if (memcmp(command, "set ui.auto_off_delay", 21) == 0) {
+    _prefs.ui_auto_off_delay = atoi(&command[21]);
+    savePrefs();
+    sprintf(reply, "> now %d seconds", _prefs.ui_auto_off_delay);
+    return true;
+  }
+  if (memcmp(command, "set ui.backlight_delay", 22) == 0) {
+    _prefs.ui_backlight_delay = atoi(&command[22]);
+    savePrefs();
+    if (_prefs.ui_backlight_delay >= 0)    
+      sprintf(reply, "> now %d seconds", _prefs.ui_backlight_delay);
+    else if (_prefs.ui_backlight_delay == -1)
+      sprintf(reply, "> now always on (-1)");
+    else
+      sprintf(reply, "> now disabled (<-1)");
+    return true;
+  }
+  if (memcmp(command, "set ui.backlight_on_keys", 24) == 0) {
+    _prefs.ui_backlight_on_keys = atoi(&command[24]);
+    savePrefs();
+    sprintf(reply, "> now %d", _prefs.ui_backlight_on_keys);
+    return true;
+  }
+  if (memcmp(command, "set ui.backlight_on_msgs", 24) == 0) {
+    _prefs.ui_backlight_on_msgs = atoi(&command[24]);
+    savePrefs();
+    sprintf(reply, "> now %d", _prefs.ui_backlight_on_msgs);
+    return true;
+  }
+  if (memcmp(command, "set ui.auto_off_blank", 21) == 0) {
+    _prefs.ui_auto_off_blank = atoi(&command[21]);
+    savePrefs();
+    sprintf(reply, "> now %d", _prefs.ui_auto_off_blank);
+    return true;
+  }
+  if (memcmp(command, "set ui.auto_off_keep_msgs", 25) == 0) {
+    _prefs.ui_auto_off_keep_msgs = atoi(&command[25]);
+    savePrefs();
+    sprintf(reply, "> now %d", _prefs.ui_auto_off_keep_msgs);
+    return true;
+  }
+  if (memcmp(command, "set ui.max_partial", 18) == 0) {
+    _prefs.ui_max_partial = atoi(&command[18]);
+    savePrefs();
+    sprintf(reply, "> now %d (applied at next screen wakeup)", _prefs.ui_max_partial);
+    return true;
+  }
+  if (memcmp(command, "set ui.nd_name", 14) == 0) {
+    _prefs.ui_nd_name = atoi(&command[14]);
+    savePrefs();
+    sprintf(reply, "> ui.nd_name is now %d", _prefs.ui_nd_name);
+    return true;
+  }
+  if (memcmp(command, "set ui.gps_action", 17) == 0) {
+    const char* v = &command[17];
+    while (*v == ' ') v++;
+    _prefs.ui_gps_action = (memcmp(v, "once", 4) == 0 || memcmp(v, "trigger", 7) == 0 || *v == '1') ? 1 : 0;   // anything else: toggle
+    savePrefs();
+    sprintf(reply, "> now %s", _prefs.ui_gps_action ? "once" : "toggle");
+    return true;
+  }
+  if (memcmp(command, "get ui.gps_action", 17) == 0) {
+    sprintf(reply, "> %s", _prefs.ui_gps_action ? "once" : "toggle");
+    return true;
+  }
+  if (memcmp(command, "get ui.show_clock", 17) == 0) {
+    sprintf(reply, "> %d", _prefs.ui_show_clock);
+    return true;
+  }
+  if (memcmp(command, "get ui.auto_off_delay", 21) == 0) {
+    sprintf(reply, "> %d seconds", _prefs.ui_auto_off_delay);
+    return true;
+  }
+  if (memcmp(command, "get ui.backlight_delay", 22) == 0) {
+    if (_prefs.ui_backlight_delay >= 0)    
+      sprintf(reply, "> %d seconds", _prefs.ui_backlight_delay);
+    else if (_prefs.ui_backlight_delay == -1)
+      sprintf(reply, "> always on (-1)");
+    else
+      sprintf(reply, "> disabled (<-1)");
+    return true;
+  }
+  if (memcmp(command, "get ui.backlight_on_keys", 24) == 0) {
+    sprintf(reply, "> %d", _prefs.ui_backlight_on_keys);
+    return true;
+  }
+  if (memcmp(command, "get ui.backlight_on_msgs", 24) == 0) {
+    sprintf(reply, "> %d", _prefs.ui_backlight_on_msgs);
+    return true;
+  }
+  if (memcmp(command, "get ui.auto_off_blank", 21) == 0) {
+    sprintf(reply, "> %d", _prefs.ui_auto_off_blank);
+    return true;
+  }
+  if (memcmp(command, "get ui.auto_off_keep_msgs", 25) == 0) {
+    sprintf(reply, "> %d", _prefs.ui_auto_off_keep_msgs);
+    return true;
+  }
+  if (memcmp(command, "get ui.max_partial", 18) == 0) {
+    sprintf(reply, "> %d", _prefs.ui_max_partial);
+    return true;
+  }
+  if (memcmp(command, "get ui.nd_name", 14) == 0) {
+    sprintf(reply, "> %d", _prefs.ui_nd_name);
+    return true;
+  }
+#endif
+
+  // fork commands (set lang, phrases, beacon ...): only from this device's own
+  // app or cable. Some of them erase files, so not for a remote contact.
+  if (sender_timestamp == 0 && runForkCommand(command, reply, 160)) return true;
+
+  return false;  // not handled
+}
+
 void MyMesh::checkCLIRescueCmd() {
   int len = strlen(cli_command);
+  // `cli_command` must stay NUL-terminated within its bounds. If it ever isn't,
+  // strlen() above can return >= sizeof(cli_command) and the loop below would
+  // then index past the buffer, so clamp defensively.
+  if (len >= (int)sizeof(cli_command)) {
+    cli_command[0] = 0;
+    len = 0;
+  }
   while (Serial.available() && len < sizeof(cli_command)-1) {
     char c = Serial.read();
     if (c != '\n') {
@@ -2646,8 +3021,9 @@ void MyMesh::checkCLIRescueCmd() {
     }
     Serial.print(c);  // echo
   }
-  if (len == sizeof(cli_command)-1) {  // command buffer full
-    cli_command[sizeof(cli_command)-1] = '\r';
+  if (len == sizeof(cli_command)-1) {  // buffer full: treat as a completed line
+    cli_command[sizeof(cli_command)-2] = '\r';  // place end-of-line marker inside the buffer
+    cli_command[sizeof(cli_command)-1] = 0;     // keep the buffer NUL-terminated
   }
 
   if (len > 0 && cli_command[len - 1] == '\r') {  // received complete line
@@ -2832,6 +3208,35 @@ static void formatLocalDateTime(uint32_t utc, int16_t tz_mins, char* buf, size_t
   formatTzOffset(tz_mins, tz, sizeof(tz));
   snprintf(buf, n, "%04d-%02d-%02d %02d:%02d:%02d %s",
            dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), dt.second(), tz);
+}
+
+// Console commands the fork does not know go to the MeshCore CLI (get radio, set gps ...)
+bool MyMesh::runStockCommand(const char* command, Print& out) {
+  if (_cli_nested) return false;   // the MeshCore CLI asked the fork: it does not know it either
+  _cli_nested = true;
+  char reply[166];
+  reply[0] = 0;
+  bool ok = handleCommand(command, 0, reply);
+  _cli_nested = false;
+  if (!ok) return false;
+  out.print("  ");
+  out.print(reply);
+  out.print("\n");
+  return true;
+}
+
+// The other way round: fork commands typed on the app's Command Line page
+bool MyMesh::runForkCommand(const char* command, char* reply, size_t cap) {
+  if (_cli_nested) return false;
+  char buf[160];
+  StrHelper::strncpy(buf, command, sizeof(buf));
+  _cli_nested = true;
+  _cli_unknown = false;
+  ConsoleReplyPrint printer(reply, cap);
+  runCLICommand(buf, printer);
+  _cli_nested = false;
+  if (_cli_unknown) { reply[0] = 0; return false; }
+  return true;
 }
 
 void MyMesh::runCLICommand(char* command, Print& out) {
@@ -3190,7 +3595,8 @@ void MyMesh::runCLICommand(char* command, Print& out) {
                _prefs.alarm_min / 60, _prefs.alarm_min % 60);
       out.print(line);
     } else if (memcmp(command, "set wifi ", 9) == 0) {
-      // set wifi ssid NAME | set wifi pass PASSWORD: WiFi builds join it after a reboot
+      // set wifi ssid NAME | set wifi pass PASSWORD: joined after a reboot
+#ifdef ENABLE_WIFI_INTERFACE
       const char* a = &command[9];
       if (memcmp(a, "ssid", 4) == 0) {
         a += 4; while (*a == ' ') a++;
@@ -3202,13 +3608,17 @@ void MyMesh::runCLICommand(char* command, Print& out) {
         out.print("  Error: set wifi ssid NAME | set wifi pass PASSWORD\n");
         return;
       }
+      _prefs.wifi_enabled = 1;
       savePrefs();
       out.print("  > saved, reboot to join\n");
+#else
+      out.print("  > no WiFi in this build\n");
+#endif
     } else if (strcmp(command, "wifi") == 0) {
-#ifdef WIFI_SSID
+#ifdef ENABLE_WIFI_INTERFACE
       IPAddress ip = WiFi.localIP();
       snprintf(line, sizeof(line), "  > wifi %s, ip %d.%d.%d.%d\n",
-               _prefs.wifi_ssid[0] ? _prefs.wifi_ssid : WIFI_SSID, ip[0], ip[1], ip[2], ip[3]);
+               _prefs.getWifiSSID(), ip[0], ip[1], ip[2], ip[3]);
       out.print(line);
 #else
       out.print("  > no WiFi in this build\n");
@@ -3305,7 +3715,7 @@ void MyMesh::runCLICommand(char* command, Print& out) {
         while (*arg == ' ') arg++;
         if (*arg == 0) {
           char tz[16];
-          formatTzOffset(_prefs.tz_offset_mins, tz, sizeof(tz));
+          formatTzOffset(_prefs.tzMins(), tz, sizeof(tz));
           snprintf(line, sizeof(line), "  > tz is %s\n", tz);
           out.print(line);
         } else {
@@ -3313,7 +3723,7 @@ void MyMesh::runCLICommand(char* command, Print& out) {
           if (!parseTzOffset(arg, mins)) {
             out.print("  Error: tz is ±H or ±H:MM, from UTC-14 to UTC+14\n");
           } else {
-            _prefs.tz_offset_mins = mins;
+            _prefs.setTzMins(mins);
             savePrefs();
             char tz[16];
             formatTzOffset(mins, tz, sizeof(tz));
@@ -3342,7 +3752,7 @@ void MyMesh::runCLICommand(char* command, Print& out) {
         const char* arg = (config[4] == ' ') ? &config[5] : "";
         while (*arg == ' ') arg++;
         if (*arg == 0) {
-          formatLocalDateTime(getRTCClock()->getCurrentTime(), _prefs.tz_offset_mins, line, sizeof(line));
+          formatLocalDateTime(getRTCClock()->getCurrentTime(), _prefs.tzMins(), line, sizeof(line));
           out.print("  > ");
           out.print(line);
           out.print("\n");
@@ -3352,14 +3762,14 @@ void MyMesh::runCLICommand(char* command, Print& out) {
             out.print("  Error: time is YYYY-MM-DD HH:MM[:SS]\n");
           } else {
             DateTime local(year, month, day, hour, minute, second);
-            int64_t utc = (int64_t)local.unixtime() - (int64_t)_prefs.tz_offset_mins * 60;
+            int64_t utc = (int64_t)local.unixtime() - (int64_t)_prefs.tzMins() * 60;
             if (utc < 1000000000LL || utc > 0xFFFFFFFFLL) {
               out.print("  Error: time out of range\n");
             } else {
               getRTCClock()->setCurrentTime((uint32_t)utc);
               _prefs.time_valid = 1;
               savePrefs();
-              formatLocalDateTime(getRTCClock()->getCurrentTime(), _prefs.tz_offset_mins, line, sizeof(line));
+              formatLocalDateTime(getRTCClock()->getCurrentTime(), _prefs.tzMins(), line, sizeof(line));
               out.print("  > time is now ");
               out.print(line);
               out.print("\n");
@@ -3367,8 +3777,11 @@ void MyMesh::runCLICommand(char* command, Print& out) {
           }
         }
       } else {
-        snprintf(line, sizeof(line), "  Error: unknown config: %s\n", config);
-        out.print(line);
+        if (!runStockCommand(command, out)) {
+          _cli_unknown = true;
+          snprintf(line, sizeof(line), "  Error: unknown config: %s\n", config);
+          out.print(line);
+        }
       }
     } else if (strcmp(command, "rebuild") == 0) {
       bool success = _store->formatFileSystem();
@@ -3513,7 +3926,10 @@ void MyMesh::runCLICommand(char* command, Print& out) {
     } else if (strcmp(command, "reboot") == 0) {
       board.reboot();  // doesn't return
     } else {
-      out.print("  Error: unknown command\n");
+      if (!runStockCommand(command, out)) {
+        _cli_unknown = true;
+        out.print("  Error: unknown command\n");
+      }
     }
 }
 
@@ -3751,6 +4167,11 @@ void MyMesh::loop() {
 #if !defined(ENABLE_USB_INTERFACE)
     checkUsbConsole();
 #endif
+#if defined(ENABLE_WIFI_INTERFACE) && defined(RP2040_PLATFORM) && !defined(ENABLE_USB_INTERFACE)
+    // RP2040 WiFi builds are headless and have no way into the rescue CLI (that needs a
+    // display + long-press), so serve config commands on the otherwise unused USB serial
+    checkCLIRescueCmd();
+#endif
   }
 
   // is there are pending dirty contacts write needed?
@@ -3758,10 +4179,6 @@ void MyMesh::loop() {
     saveContacts();
     dirty_contacts_expiry = 0;
   }
-
-#ifdef DISPLAY_CLASS
-  if (_ui) _ui->setHasConnection(_serial->isConnected());
-#endif
 
 #if ENV_INCLUDE_GPS == 1
   checkBeacon();

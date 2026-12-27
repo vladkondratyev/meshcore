@@ -62,6 +62,15 @@ class GxEPDDisplay : public DisplayDriver {
   bool _force_full = false;
   uint8_t _refresh_mode = 0;       // see DisplayDriver::setRefreshMode
   uint16_t _partial_updates = 0;   // small updates since the last full refresh
+  bool _force_full_refresh = false;
+  int _partial_refresh_count = 0;
+  int _max_partial_refresh = 0;
+  void (*_busy_hook)() = NULL;
+
+  static void busyCallback(const void* self) {
+    ((const GxEPDDisplay*)self)->_busy_hook();
+    delay(1);  // same as GxEPD2 does without a callback
+  }
 
 public:
 #if defined(EINK_DISPLAY_MODEL)
@@ -77,8 +86,14 @@ public:
   void clean() override;
   void markFull() override { _force_full = true; }
   void setRefreshMode(uint8_t mode) override { _refresh_mode = mode > 2 ? 0 : mode; }
+  void forceFullRefresh() override { _force_full_refresh = true; }
+  void turnOn(int max_partial) override;
+  void setBusyHook(void (*hook)()) override { _busy_hook = hook; }
   void turnOn() override;
-  void turnOff() override;
+  void turnOff(bool blank) override;
+  void turnOff() override { turnOff(false); }
+  virtual void blankScreen();
+  virtual void setMaxPartialRefresh(int count) {_max_partial_refresh = count; }
   void clear() override;
   void startFrame(ColorVal bkg = UIColor::window_bkg) override;
   void setTextSize(int sz) override;
@@ -93,6 +108,7 @@ public:
   int frameWidth() override;
   int frameHeight() override;
   void blit1(int x, int y, int w, int h, const uint8_t* bits) override;
+  void drawSleepIcon();
   uint16_t getTextWidth(const char* str) override;
   void endFrame() override;
 };

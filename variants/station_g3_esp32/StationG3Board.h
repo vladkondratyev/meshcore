@@ -6,8 +6,17 @@
 #include "LoRaFEMControl.h"
 
 class StationG3Board : public ESP32Board {
+  KeyValueStore* _prefs = NULL;
+
 public:
   LoRaFEMControl loRaFEMControl;
+
+  bool setLoRaFemLnaEnabled(bool enable) override;
+  bool canControlLoRaFemLna() const override { return loRaFEMControl.canControlLNA(); }
+  bool isLoRaFemLnaEnabled() const override;
+  bool setLoRaFemPaGainEnabled(bool enable) override;
+  bool canControlLoRaFemPaGain() const override { return loRaFEMControl.canControlPAGain(); }
+  bool isLoRaFemPaGainEnabled() const override;
 
   void begin() {
     ESP32Board::begin();
@@ -24,6 +33,10 @@ public:
       rtc_gpio_deinit((gpio_num_t)P_LORA_DIO_1);
     }
   }
+
+  void attachDynamicPrefs(KeyValueStore* prefs);
+
+  bool handleCommand(const char* command, uint32_t sender_timestamp, char* reply) override;
 
   void setPrimaryLNAEnable(bool enabled) {
     loRaFEMControl.setLNAEnable(enabled);
@@ -42,13 +55,6 @@ public:
     ESP32Board::onAfterTransmit();
     loRaFEMControl.setRxModeEnable();
   }
-
-  bool setLoRaFemLnaEnabled(bool enable) override;
-  bool canControlLoRaFemLna() const override;
-  bool isLoRaFemLnaEnabled() const override;
-  bool setLoRaFemPaGainEnabled(bool enable) override;
-  bool canControlLoRaFemPaGain() const override;
-  bool isLoRaFemPaGainEnabled() const override;
 
   void powerOff() override;
 

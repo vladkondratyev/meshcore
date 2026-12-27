@@ -16,13 +16,13 @@
 
 #include <Arduino.h>
 
-#if defined(ESP32) && (defined(BLE_PIN_CODE) || defined(WIFI_SSID)) && !defined(RELAY_DISABLE)
+#if defined(ESP32) && (defined(BLE_PIN_CODE) || defined(ENABLE_WIFI_INTERFACE)) && !defined(RELAY_DISABLE)
   #define RELAY_SUPPORT 1
 #endif
 #if defined(ESP32) && defined(BLE_PIN_CODE) && !defined(RELAY_DISABLE)
   #define RELAY_BLE 1
 #endif
-#if defined(ESP32) && defined(WIFI_SSID) && !defined(RELAY_DISABLE)
+#if defined(ESP32) && defined(ENABLE_WIFI_INTERFACE) && !defined(RELAY_DISABLE)
   #define RELAY_WIFI 1
 #endif
 

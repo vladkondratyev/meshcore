@@ -2,10 +2,9 @@
 #include <Mesh.h>
 
 #include "MyMesh.h"
-
 #ifdef DISPLAY_CLASS
-  #include "UITask.h"
-  static UITask ui_task(board, display);
+  #include "RepeaterUI.h"
+  static RepeaterUI repeater_ui(board, display);
 #endif
 
 #ifdef ETHERNET_ENABLED
@@ -117,7 +116,7 @@ void setup() {
   the_mesh.begin(fs);
 
 #ifdef DISPLAY_CLASS
-  ui_task.begin(the_mesh.getNodePrefs(), FIRMWARE_BUILD_DATE, FIRMWARE_VERSION);
+  repeater_ui.begin(the_mesh.getNodePrefs(), FIRMWARE_BUILD_DATE, FIRMWARE_VERSION);
 #endif
 
 #ifdef ETHERNET_ENABLED
@@ -134,10 +133,17 @@ void setup() {
 
 void loop() {
 #ifdef DISPLAY_CLASS
-  ui_task.pollButton();
+  repeater_ui.pollButton();
 #endif
   // Handle Serial CLI
   int len = strlen(command);
+  // `command` must stay NUL-terminated within its bounds. If it ever isn't,
+  // strlen() above can return >= sizeof(command) and the loop below would then
+  // index past the buffer, so clamp defensively.
+  if (len >= (int)sizeof(command)) {
+    command[0] = 0;
+    len = 0;
+  }
   while (Serial.available() && len < sizeof(command)-1) {
     char c = Serial.read();
     if (c != '\n') {
@@ -147,8 +153,9 @@ void loop() {
     }
     if (c == '\r') break;
   }
-  if (len == sizeof(command)-1) {  // command buffer full
-    command[sizeof(command)-1] = '\r';
+  if (len == sizeof(command)-1) {  // buffer full: treat as a completed line
+    command[sizeof(command)-2] = '\r';  // place end-of-line marker inside the buffer
+    command[sizeof(command)-1] = 0;     // keep the buffer NUL-terminated
   }
 
   if (len > 0 && command[len - 1] == '\r') {  // received complete line
@@ -169,6 +176,8 @@ void loop() {
 
     command[0] = 0;  // reset command buffer
   }
+
+  board.loop();   // let the board feed its watchdog, run periodic housekeeping
 
 #ifdef ETHERNET_ENABLED
   ethernet_loop_maintain();
@@ -220,7 +229,7 @@ void loop() {
   the_mesh.loop();
   sensors.loop();
 #ifdef DISPLAY_CLASS
-  ui_task.loop();
+  repeater_ui.loop();
 #endif
   rtc_clock.tick();
 

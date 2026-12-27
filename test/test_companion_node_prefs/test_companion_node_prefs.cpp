@@ -4,7 +4,12 @@
 #include <cstring>
 #include <string>
 
-#include "../../examples/companion_radio/NodePrefs.h"
+#define ENABLE_WIFI_INTERFACE 1   // the WiFi settings are part of the test
+#include "../../src/helpers/CompanionNodePrefs.h"
+
+// CommonRadioPrefs.cpp needs a board's target.h; these two are not under test
+bool CommonRadioPrefs::getByKey(const char*, char*, size_t) { return false; }
+bool CommonRadioPrefs::setByKey(const char*, const char*) { return false; }
 
 class ReplayStream : public Stream {
   const char* _text;
@@ -114,6 +119,39 @@ TEST(CompanionNodePrefs, SportStopwatchRoundTrip) {
   ASSERT_EQ(0, loaded.sw_sport);
   ASSERT_TRUE(loaded.loadSerial(input));
   EXPECT_EQ(1, loaded.sw_sport);
+}
+
+// Fork releases up to 0.1.21 kept the time zone in minutes ("tz") and the
+// network as "wf_ssid" / "wf_pwd": an update must not lose them.
+TEST(CompanionNodePrefs, OldForkSettingsMoveOver) {
+  ReplayStream input("{comp:{tz:330,wf_ssid:\"home\",wf_pwd:\"secret12\"}}");
+  NodePrefs p;
+  ASSERT_TRUE(p.loadSerial(input));
+  EXPECT_TRUE(p.migrateForkPrefs());
+  EXPECT_EQ(330, p.tzMins());
+  EXPECT_FLOAT_EQ(5.5f, p.tz_offset);
+  EXPECT_STREQ("home", p.wifi_ssid);
+  EXPECT_STREQ("secret12", p.wifi_pwd);
+  EXPECT_FALSE(p.migrateForkPrefs());   // once only
+}
+
+TEST(CompanionNodePrefs, OldForkSettingsDoNotReplaceNewOnes) {
+  NodePrefs p;
+  p.setTzMins(180);
+  strcpy(p.wifi_ssid, "new");
+  p.old_tz_mins = 60;
+  strcpy(p.old_wifi_ssid, "old");
+  EXPECT_TRUE(p.migrateForkPrefs());
+  EXPECT_EQ(180, p.tzMins());
+  EXPECT_STREQ("new", p.wifi_ssid);
+}
+
+TEST(CompanionNodePrefs, TimeZoneMinutesSurviveTheFloat) {
+  NodePrefs p;
+  for (int m = -14 * 60; m <= 14 * 60; m++) {
+    p.setTzMins(m);
+    ASSERT_EQ(m, p.tzMins());
+  }
 }
 
 int main(int argc, char** argv) {

@@ -11,6 +11,7 @@
 #include <helpers/ui/ST7789Display.h>
 #include <helpers/ui/MomentaryButton.h>
 #include <CardputerKeyboard.h>
+#include <UITask.h>
 #endif
 
 extern CardputerAdvBoard board;
@@ -22,6 +23,7 @@ extern SensorManager sensors;
 extern DISPLAY_CLASS display;
 extern MomentaryButton user_btn;
 extern CardputerKeyboard keyboard;
+extern UITask ui_task;
 #endif
 
 bool radio_init();
