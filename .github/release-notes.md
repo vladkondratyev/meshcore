@@ -1,4 +1,4 @@
-Прошивка companion для **Heltec T114, V3 и V4** на основе [TERMIN36/MeshCore](https://github.com/TERMIN36/MeshCore). Как пользоваться: [README](https://github.com/vladkondratyev/meshcore#readme).
+Прошивка companion для **Heltec T114, V3 и V4** на основе официального [MeshCore](https://github.com/meshcore-dev/MeshCore) 1.19.0. Форк начинался с [TERMIN36/MeshCore](https://github.com/TERMIN36/MeshCore). Как пользоваться: [README](https://github.com/vladkondratyev/meshcore#readme).
 
 ## Что нового в v1.19.0-0.1.22
 
